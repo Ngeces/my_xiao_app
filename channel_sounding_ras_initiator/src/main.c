@@ -23,35 +23,24 @@
 #include <bluetooth/cs_de.h>
 
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/sys/printk.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(app_main, LOG_LEVEL_INF);
 
-/* Calibration factors derived from measurements at 0.5m, 1m, 2m, 3m, and 4m
- * Formula: Actual_distance = (Raw_measurement - OFFSET) / SLOPE
- * 
- * Weighting strategy based on stability testing:
- * - Phase Slope: Most consistent across range (Weight: 50% - 2:1 ratio)
- * - RTT: Stable but noisier (Weight: 25%)
- * - IFFT: Phase ambiguity issues (Weight: 25%)
+/* Raw PBR I/Q step record matching Zenodo 17347695 dataset format:
+ * initiator_quality;reflector_quality;channel;antenna;initiator_I;initiator_Q;reflector_I;reflector_Q
  */
-
-/* Phase Slope calibration: Actual = (Phase_raw - 1.307) / 1.786 */
-/* Most stable and consistent method - primary distance estimator */
-#define PHASE_SLOPE_SLOPE   (1.786f)
-#define PHASE_SLOPE_OFFSET_M (1.307f)
-#define PHASE_WEIGHT        (0.50f)    /* Highest weight - 2:1 ratio vs others */
-
-/* RTT calibration: Actual = (RTT_raw - 3.200) / 1.800 */
-#define RTT_SLOPE           (1.800f)
-#define RTT_OFFSET_M        (3.200f)
-#define RTT_WEIGHT          (0.25f)
-
-/* IFFT calibration: Complex non-linear, use best-fit approximation */
-/* At short range (< 2m): ~1.75m offset, at long range more linear */
-#define IFFT_SLOPE          (1.600f)   /* Approximate slope for calibration */
-#define IFFT_OFFSET_M       (1.400f)   /* Approximate offset */
-#define IFFT_WEIGHT         (0.25f)
+struct zenodo_iq_step {
+	uint8_t init_quality;
+	uint8_t refl_quality;
+	uint8_t channel;
+	uint8_t antenna;
+	int16_t init_i;
+	int16_t init_q;
+	int16_t refl_i;
+	int16_t refl_q;
+};
 
 /* LED control for Xiao nRF54L15 */
 static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
@@ -85,7 +74,7 @@ static inline void dk_set_led_off(uint8_t led) {
 #define CS_CONFIG_ID	       0
 #define NUM_MODE_0_STEPS       3
 #define PROCEDURE_COUNTER_NONE (-1)
-#define DE_SLIDING_WINDOW_SIZE (9)
+#define DE_SLIDING_WINDOW_SIZE (5)
 #define MAX_AP		       (CONFIG_BT_RAS_MAX_ANTENNA_PATHS)
 
 #define CHANNEL_INDEX_OFFSET (2)
@@ -118,8 +107,17 @@ static uint32_t ras_feature_bits;
 static uint8_t buffer_index;
 static uint8_t buffer_num_valid;
 static cs_de_dist_estimates_t distance_estimate_buffer[MAX_AP][DE_SLIDING_WINDOW_SIZE];
+static cs_de_dist_estimates_t latest_raw_estimates[MAX_AP];
 static struct bt_conn_le_cs_config cs_config;
 static uint16_t m_n_iqs[CONFIG_BT_RAS_MAX_ANTENNA_PATHS][CS_DE_NUM_CHANNELS];
+
+/* Working buffer filled on BLE callback thread, snapshot copied for main() UART output */
+static struct zenodo_iq_step working_iq_steps[BT_RAS_MAX_STEPS_PER_PROCEDURE];
+static uint16_t working_iq_step_count;
+static struct zenodo_iq_step snapshot_iq_steps[BT_RAS_MAX_STEPS_PER_PROCEDURE];
+static uint16_t snapshot_iq_step_count;
+static uint16_t snapshot_ranging_counter;
+static struct zenodo_iq_step print_iq_steps[BT_RAS_MAX_STEPS_PER_PROCEDURE];
 
 static void store_distance_estimates(cs_de_report_t *p_report)
 {
@@ -160,16 +158,31 @@ static void extract_pcts(cs_de_report_t *p_report, uint8_t channel_index,
                         LOG_WRN("Invalid antenna path.");
                         return;
                 }
-                if (local_tone_info[tone_index].quality_indicator !=
-                            BT_HCI_LE_CS_TONE_QUALITY_HIGH ||
-                    remote_tone_info[tone_index].quality_indicator !=
-                            BT_HCI_LE_CS_TONE_QUALITY_HIGH) {
-                        return;
-                }
                 struct bt_le_cs_iq_sample local_iq =
                         bt_le_cs_parse_pct(local_tone_info[tone_index].phase_correction_term);
                 struct bt_le_cs_iq_sample remote_iq =
                         bt_le_cs_parse_pct(remote_tone_info[tone_index].phase_correction_term);
+
+                /* Record every PBR step (including quality 0/1/2/3) for Zenodo 17347695 CSV */
+                if (working_iq_step_count < BT_RAS_MAX_STEPS_PER_PROCEDURE) {
+                        working_iq_steps[working_iq_step_count++] = (struct zenodo_iq_step){
+                                .init_quality = local_tone_info[tone_index].quality_indicator,
+                                .refl_quality = remote_tone_info[tone_index].quality_indicator,
+                                .channel = channel_index + CHANNEL_INDEX_OFFSET,
+                                .antenna = (uint8_t)antenna_path,
+                                .init_i = local_iq.i,
+                                .init_q = local_iq.q,
+                                .refl_i = remote_iq.i,
+                                .refl_q = remote_iq.q,
+                        };
+                }
+
+                if (local_tone_info[tone_index].quality_indicator !=
+                            BT_HCI_LE_CS_TONE_QUALITY_HIGH ||
+                    remote_tone_info[tone_index].quality_indicator !=
+                            BT_HCI_LE_CS_TONE_QUALITY_HIGH) {
+                        continue;
+                }
                 m_n_iqs[antenna_path][channel_index]++;
                 if (m_n_iqs[antenna_path][channel_index] == 1) {
                         p_report->iq_tones[antenna_path].i_local[channel_index] = local_iq.i;
@@ -317,41 +330,6 @@ static cs_de_dist_estimates_t get_distance(uint8_t ap)
 	averaged_result.phase_slope = median_inplace(num_phase_slope, temp_phase_slope);
 	averaged_result.rtt = median_inplace(num_rtt, temp_rtt);
 
-	/* Apply calibration: Actual = (Raw - Offset) / Slope 
-	 * Store calibrated values back into the result structure
-	 */
-	float ifft_calibrated = 0.0f;
-	float phase_calibrated = 0.0f;
-	float rtt_calibrated = 0.0f;
-	
-	bool ifft_valid = false;
-	bool phase_valid = false;
-	bool rtt_valid = false;
-
-	/* Calibrate IFFT - ignore zeros and invalid values */
-	if (isfinite(averaged_result.ifft) && averaged_result.ifft > 0.01f) {
-		ifft_calibrated = (averaged_result.ifft - IFFT_OFFSET_M) / IFFT_SLOPE;
-		if (ifft_calibrated < 0.0f) ifft_calibrated = 0.0f;
-		ifft_valid = true;
-		averaged_result.ifft = ifft_calibrated;
-	}
-
-	/* Calibrate Phase Slope - ignore zeros and invalid values */
-	if (isfinite(averaged_result.phase_slope) && averaged_result.phase_slope > 0.01f) {
-		phase_calibrated = (averaged_result.phase_slope - PHASE_SLOPE_OFFSET_M) / PHASE_SLOPE_SLOPE;
-		if (phase_calibrated < 0.0f) phase_calibrated = 0.0f;
-		phase_valid = true;
-		averaged_result.phase_slope = phase_calibrated;
-	}
-
-	/* Calibrate RTT - ignore zeros and invalid values */
-	if (isfinite(averaged_result.rtt) && averaged_result.rtt > 0.01f) {
-		rtt_calibrated = (averaged_result.rtt - RTT_OFFSET_M) / RTT_SLOPE;
-		if (rtt_calibrated < 0.0f) rtt_calibrated = 0.0f;
-		rtt_valid = true;
-		averaged_result.rtt = rtt_calibrated;
-	}
-
 	return averaged_result;
 }
 
@@ -393,6 +371,7 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 
         memset(&cs_de_report, 0x0, sizeof(cs_de_report_t));
         memset(m_n_iqs, 0, sizeof(m_n_iqs));
+        working_iq_step_count = 0;
 
         bt_ras_rreq_rd_subevent_data_parse(&latest_peer_steps, &latest_local_steps, cs_config.role,
                                            process_ranging_header, NULL, process_step_data,
@@ -427,6 +406,18 @@ static void ranging_data_cb(struct bt_conn *conn, uint16_t ranging_counter, int 
 				store_distance_estimates(&cs_de_report);
 			}
 		}
+	}
+
+	if (working_iq_step_count > 0) {
+		k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+		for (uint8_t ap = 0; ap < cs_de_report.n_ap && ap < MAX_AP; ap++) {
+			latest_raw_estimates[ap] = cs_de_report.distance_estimates[ap];
+		}
+		snapshot_iq_step_count = working_iq_step_count;
+		snapshot_ranging_counter = ranging_counter;
+		memcpy(snapshot_iq_steps, working_iq_steps,
+		       working_iq_step_count * sizeof(struct zenodo_iq_step));
+		k_mutex_unlock(&distance_estimate_buffer_mutex);
 		k_sem_give(&sem_distance_estimate_updated);
 	}
 }
@@ -936,9 +927,12 @@ int main(void)
 
 	k_sem_take(&sem_remote_capabilities_obtained, K_FOREVER);
 
+	/* Pure PBR Mode 2 with channel_map_repetition = 3 (~160 PBR steps across 72 channels,
+	 * matching Zenodo 17347695 dataset configuration)
+	 */
 	struct bt_le_cs_create_config_params config_params = {
 		.id = CS_CONFIG_ID,
-		.mode = BT_CONN_LE_CS_MAIN_MODE_2_SUB_MODE_1,
+		.mode = BT_CONN_LE_CS_MAIN_MODE_2_NO_SUB_MODE,
 		.min_main_mode_steps = 2,
 		.max_main_mode_steps = 5,
 		.main_mode_repetition = 0,
@@ -946,7 +940,7 @@ int main(void)
 		.role = BT_CONN_LE_CS_ROLE_INITIATOR,
 		.rtt_type = BT_CONN_LE_CS_RTT_TYPE_AA_ONLY,
 		.cs_sync_phy = BT_CONN_LE_CS_SYNC_1M_PHY,
-		.channel_map_repetition = 1,
+		.channel_map_repetition = 3,
 		.channel_selection_type = BT_CONN_LE_CS_CHSEL_TYPE_3B,
 		.ch3c_shape = BT_CONN_LE_CS_CH3C_SHAPE_HAT,
 		.ch3c_jump = 2,
@@ -971,11 +965,20 @@ int main(void)
 
 	k_sem_take(&sem_cs_security_enabled, K_FOREVER);
 
+	/* 20ms ACL conn interval (0x10 * 1.25ms) = 32 * 0.625ms procedure units.
+	 * Interval = 20 ACL events (400ms, ~2.5 measurements/sec) leaves plenty of
+	 * headroom for 160 PBR steps + RAS transfer + 115200-baud UART IQ_CSV streaming.
+	 */
+	const uint16_t acl_interval_in_proc_units = 0x10 * 2;
+	const uint16_t desired_proc_interval = 20;
+	const uint16_t desired_max_proc_len =
+		acl_interval_in_proc_units * (desired_proc_interval - 1);
+
 	const struct bt_le_cs_set_procedure_parameters_param procedure_params = {
 		.config_id = CS_CONFIG_ID,
-		.max_procedure_len = 1000,
-		.min_procedure_interval = realtime_rd ? 5 : 10,
-		.max_procedure_interval = realtime_rd ? 5 : 10,
+		.max_procedure_len = desired_max_proc_len,
+		.min_procedure_interval = desired_proc_interval,
+		.max_procedure_interval = desired_proc_interval,
 		.max_procedure_count = 0,
 		.min_subevent_len = 16000,
 		.max_subevent_len = 16000,
@@ -1004,48 +1007,56 @@ int main(void)
 		return 0;
 	}
 
-	LOG_INF("=== Channel Sounding with Weighted Average Fusion ===");
-	LOG_INF("Calibrated distance shown for each method + weighted average");
-	LOG_INF("Weights: Phase=50%%, RTT=25%%, IFFT=25%% (2:1:1 ratio)");
-	LOG_INF("========================================================");
+	LOG_INF("=== Bluetooth 6.0 Channel Sounding PBR (Zenodo 17347695 I/Q Format) ===");
+	LOG_INF("IQ_CSV step format: init_q;refl_q;ch;ant;init_I;init_Q;refl_I;refl_Q");
 
 	while (true) {
 		k_sem_take(&sem_distance_estimate_updated, K_FOREVER);
+
+		uint16_t print_count = 0;
+		uint16_t seq = 0;
+		cs_de_dist_estimates_t raw_ap0 = {};
+
+		k_mutex_lock(&distance_estimate_buffer_mutex, K_FOREVER);
+		print_count = snapshot_iq_step_count;
+		seq = snapshot_ranging_counter;
+		raw_ap0 = latest_raw_estimates[0];
+		if (print_count > 0) {
+			memcpy(print_iq_steps, snapshot_iq_steps,
+			       print_count * sizeof(struct zenodo_iq_step));
+			snapshot_iq_step_count = 0;
+		}
+		k_mutex_unlock(&distance_estimate_buffer_mutex);
+
 		if (buffer_num_valid != 0) {
 			for (uint8_t ap = 0; ap < MAX_AP; ap++) {
-				cs_de_dist_estimates_t distance_on_ap = get_distance(ap);
-				uint32_t timestamp = k_uptime_get_32();
+				cs_de_dist_estimates_t dist = get_distance(ap);
 
-				/* Calculate weighted average, ignoring zero/invalid values */
-				float weighted_sum = 0.0f;
-				float weight_sum = 0.0f;
-
-				if (distance_on_ap.ifft > 0.01f) {
-					weighted_sum += distance_on_ap.ifft * IFFT_WEIGHT;
-					weight_sum += IFFT_WEIGHT;
-				}
-				if (distance_on_ap.phase_slope > 0.01f) {
-					weighted_sum += distance_on_ap.phase_slope * PHASE_WEIGHT;
-					weight_sum += PHASE_WEIGHT;
-				}
-				if (distance_on_ap.rtt > 0.01f) {
-					weighted_sum += distance_on_ap.rtt * RTT_WEIGHT;
-					weight_sum += RTT_WEIGHT;
-				}
-
-				float best_estimate = 0.0f;
-				if (weight_sum > 0.01f) {
-					best_estimate = weighted_sum / weight_sum;
-				}
-
-				/* Log individual calibrated values and weighted average */
-				LOG_INF("[AP%u] IFFT:%.2fm Phase:%.2fm RTT:%.2fm → Best:%.2fm",
-					ap,
-					(double)distance_on_ap.ifft,
-					(double)distance_on_ap.phase_slope,
-					(double)distance_on_ap.rtt,
-					(double)best_estimate);
+				printk("[DIST] seq=%u steps=%u IFFT=%.2fm Phase=%.2fm (raw_ifft=%.2fm raw_phase=%.2fm)\n",
+				       seq,
+				       print_count,
+				       (double)dist.ifft,
+				       (double)dist.phase_slope,
+				       (double)raw_ap0.ifft,
+				       (double)raw_ap0.phase_slope);
 			}
+		}
+
+		if (print_count > 0) {
+			printk("IQ_CSV:");
+			for (uint16_t i = 0; i < print_count; i++) {
+				printk("%s%u;%u;%u;%u;%d;%d;%d;%d",
+				       (i == 0) ? "" : ",",
+				       print_iq_steps[i].init_quality,
+				       print_iq_steps[i].refl_quality,
+				       print_iq_steps[i].channel,
+				       print_iq_steps[i].antenna,
+				       print_iq_steps[i].init_i,
+				       print_iq_steps[i].init_q,
+				       print_iq_steps[i].refl_i,
+				       print_iq_steps[i].refl_q);
+			}
+			printk("\n");
 		}
 	}
 

@@ -1,0 +1,2 @@
+file,scenario,true_distance_m,num_measurements,mean_ifft_m,mean_phase_slope_m,recorded_at
+dataset/LOS/cs_iq_1.00m_20261207_162147.csv,LOS,1.000,50,1.2574,1.5000,2026-12-07T16:22:11
